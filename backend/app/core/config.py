@@ -28,6 +28,8 @@ class Settings(BaseSettings):
     REDIS_URL: str = "redis://localhost:6379/0"
     QDRANT_URL: str = "http://localhost:6333"
     QDRANT_COLLECTION: str = "knowledge_chunks"
+    STORAGE_DIR: str = "./storage"
+    GEMINI_API_KEY: str | None = None
 
     # --- Auth ---
     JWT_SECRET_KEY: str = "dev-only-insecure-secret-do-not-use-in-prod-32chars"

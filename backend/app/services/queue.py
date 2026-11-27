@@ -1,0 +1,40 @@
+from uuid import UUID
+
+from arq import ArqRedis, create_pool
+from arq.connections import RedisSettings
+
+from app.core.config import get_settings
+
+_redis_pool: ArqRedis | None = None
+
+
+async def get_arq_pool() -> ArqRedis:
+    """Lazily initialize and return the Arq Redis connection pool."""
+    global _redis_pool
+    if _redis_pool is None:
+        settings = get_settings()
+        _redis_pool = await create_pool(RedisSettings.from_dsn(settings.REDIS_URL))
+    return _redis_pool
+
+
+async def close_arq_pool() -> None:
+    """Close the shared Arq Redis pool on shutdown."""
+    global _redis_pool
+    if _redis_pool is not None:
+        await _redis_pool.close()
+        _redis_pool = None
+
+
+async def enqueue_ingestion_job(job_id: UUID, tenant_id: UUID) -> None:
+    pool = await get_arq_pool()
+    await pool.enqueue_job("process_ingestion_job", str(job_id), str(tenant_id))
+
+
+async def enqueue_deletion_job(doc_id: UUID, tenant_id: UUID) -> None:
+    pool = await get_arq_pool()
+    await pool.enqueue_job("process_deletion_job", str(doc_id), str(tenant_id))
+
+
+async def enqueue_acl_sync_job(doc_id: UUID, tenant_id: UUID) -> None:
+    pool = await get_arq_pool()
+    await pool.enqueue_job("process_acl_sync_job", str(doc_id), str(tenant_id))

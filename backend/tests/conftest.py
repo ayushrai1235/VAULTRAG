@@ -1,9 +1,10 @@
 import os
-from collections.abc import Generator
+from collections.abc import AsyncGenerator, Generator
 
 import pytest
 
 from app.core.config import get_settings
+from app.core.database import engine
 
 
 @pytest.fixture(autouse=True)
@@ -12,6 +13,13 @@ def reset_settings_cache() -> Generator[None, None, None]:
     get_settings.cache_clear()
     yield
     get_settings.cache_clear()
+
+
+@pytest.fixture(scope="session", autouse=True)
+async def dispose_global_engine() -> AsyncGenerator[None, None]:
+    """Dispose the shared asyncpg pool cleanly before the session event loop closes."""
+    yield
+    await engine.dispose()
 
 
 @pytest.fixture
