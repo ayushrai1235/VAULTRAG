@@ -17,7 +17,10 @@ async def test_demo_switch_disabled_in_production(env_override) -> None:
             "/api/v1/auth/demo-switch",
             json={"demo_persona_id": "acme_admin"},
         )
+        cfg = await client.get("/api/v1/auth/config")
     assert resp.status_code == 404
+    assert cfg.status_code == 200
+    assert cfg.json() == {"demo_mode": False}
 
 
 @pytest.mark.asyncio
@@ -27,3 +30,10 @@ async def test_demo_switch_registered_in_demo_env(env_override) -> None:
 
     app = create_app()
     assert "/api/v1/auth/demo-switch" in app.openapi()["paths"]
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
+        cfg = await client.get("/api/v1/auth/config")
+        logout = await client.post("/api/v1/auth/logout")
+    assert cfg.status_code == 200
+    assert cfg.json() == {"demo_mode": True}
+    assert logout.status_code == 200
+    assert logout.json() == {"status": "logged_out"}

@@ -19,6 +19,7 @@ from app.schemas.eval import (
     EvalRunRequest,
 )
 from app.services.audit import AuditService
+from app.services.queue import enqueue_eval_job
 
 router = APIRouter(prefix="/evals", tags=["evals"])
 _authz = AuthorizationService()
@@ -78,7 +79,17 @@ async def trigger_eval_run(
         metadata={"dataset": body.dataset, "pipeline_mode": body.pipeline_mode},
     )
     await db.commit()
-    return EvalRunCreateResponse(run_id=run.id, job_id=None, status="running")
+
+    arq_job_id = await enqueue_eval_job(
+        run.id, tenant_id, body.dataset, body.pipeline_mode, body.split
+    )
+    job_uuid: UUID | None = None
+    if arq_job_id:
+        try:
+            job_uuid = UUID(arq_job_id)
+        except ValueError:
+            job_uuid = None
+    return EvalRunCreateResponse(run_id=run.id, job_id=job_uuid, status="running")
 
 
 @router.get("", response_model=list[EvalRunItem])

@@ -4,6 +4,7 @@ from arq.connections import RedisSettings
 from arq.cron import cron
 
 from app.core.config import get_settings
+from app.workers.eval_worker import process_eval_job
 from app.workers.ingestion import (
     process_acl_sync_job,
     process_deletion_job,
@@ -20,6 +21,7 @@ class WorkerSettings:
         process_ingestion_job,
         process_deletion_job,
         process_acl_sync_job,
+        process_eval_job,
         reconcile,
     ]
     cron_jobs: ClassVar[list] = [

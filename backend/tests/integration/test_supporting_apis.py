@@ -141,10 +141,11 @@ async def test_tenants_conversations_jobs_evals_and_reconciliation() -> None:
             assert retry_resp.status_code == 200
             assert retry_resp.json()["status"] == "queued"
 
-            ev_create = await client.post(
-                "/api/v1/evals/run",
-                json={"dataset": "ci_smoke_v1", "pipeline_mode": "E7", "split": "ci_smoke"},
-            )
+            with patch("app.api.v1.evals.enqueue_eval_job", new=AsyncMock(return_value=None)):
+                ev_create = await client.post(
+                    "/api/v1/evals/run",
+                    json={"dataset": "ci_smoke_v1", "pipeline_mode": "E7", "split": "ci_smoke"},
+                )
             assert ev_create.status_code == 202
             run_id = ev_create.json()["run_id"]
             ev_get = await client.get(f"/api/v1/evals/{run_id}")

@@ -54,3 +54,11 @@ async def set_user_context(session: AsyncSession, user_id: str) -> None:
         text("SELECT set_config('app.current_user_id', :uid, true)"),
         {"uid": str(user_id)},
     )
+
+
+async def set_invite_token_context(session: AsyncSession, token_hash: str) -> None:
+    """Set transaction-scoped invite token hash for invite lookup RLS."""
+    await session.execute(
+        text("SELECT set_config('app.current_invite_token_hash', :h, true)"),
+        {"h": str(token_hash)},
+    )

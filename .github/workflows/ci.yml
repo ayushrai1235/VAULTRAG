@@ -1,0 +1,206 @@
+name: VaultRAG CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  PYTHON_VERSION: "3.11"
+  NODE_VERSION: "22"
+
+jobs:
+  lint-typecheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install backend dev dependencies
+        working-directory: backend
+        run: pip install -e ".[dev]"
+
+      - name: Backend lint & type-check
+        working-directory: backend
+        run: |
+          ruff check app tests ../evals
+          mypy app
+
+      - name: Frontend type-check & build
+        working-directory: frontend
+        run: |
+          npm ci
+          npx tsc --noEmit
+          npm run build
+
+  unit-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Install backend dev dependencies
+        working-directory: backend
+        run: pip install -e ".[dev]"
+      - name: Run unit tests
+        working-directory: backend
+        run: pytest tests/unit/ -v
+
+  security-tests:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: vaultrag
+          VAULTRAG_APP_PASSWORD: vaultrag_dev_pass
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d vaultrag"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      qdrant:
+        image: qdrant/qdrant:v1.12.1
+        ports:
+          - 6333:6333
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+    env:
+      DATABASE_URL: postgresql+asyncpg://vaultrag_app:vaultrag_dev_pass@localhost:5432/vaultrag
+      DATABASE_URL_MIGRATIONS: postgresql+asyncpg://postgres:postgres@localhost:5432/vaultrag
+      QDRANT_URL: http://localhost:6333
+      REDIS_URL: redis://localhost:6379/0
+      JWT_SECRET_KEY: ci-test-secret-do-not-use-in-production-32chars
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Install backend & psql client
+        working-directory: backend
+        run: |
+          sudo apt-get update && sudo apt-get install -y postgresql-client
+          pip install -e ".[dev]"
+      - name: Bootstrap non-superuser role & run migrations
+        working-directory: backend
+        run: |
+          PGPASSWORD=postgres POSTGRES_USER=postgres POSTGRES_DB=vaultrag VAULTRAG_APP_PASSWORD=vaultrag_dev_pass \
+            bash ../infra/postgres-init/00-create-app-role.sh --host=localhost || \
+            PGPASSWORD=postgres psql -h localhost -U postgres -d vaultrag -c "CREATE ROLE vaultrag_app WITH LOGIN PASSWORD 'vaultrag_dev_pass' NOSUPERUSER NOCREATEDB NOCREATEROLE;"
+          alembic upgrade head
+      - name: Gate 1 & Gate 3 — Security & Fail-Closed Suite
+        working-directory: backend
+        run: pytest tests/security/ -v -x --tb=short
+      - name: Gate 2 — Production Demo-Block Gate
+        working-directory: backend
+        env:
+          APP_ENV: production
+        run: pytest tests/security/test_demo_isolation.py -v
+
+  integration-tests:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: vaultrag
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d vaultrag"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      qdrant:
+        image: qdrant/qdrant:v1.12.1
+        ports:
+          - 6333:6333
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+    env:
+      DATABASE_URL: postgresql+asyncpg://vaultrag_app:vaultrag_dev_pass@localhost:5432/vaultrag
+      DATABASE_URL_MIGRATIONS: postgresql+asyncpg://postgres:postgres@localhost:5432/vaultrag
+      QDRANT_URL: http://localhost:6333
+      REDIS_URL: redis://localhost:6379/0
+      JWT_SECRET_KEY: ci-test-secret-do-not-use-in-production-32chars
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Install dependencies & migrate
+        working-directory: backend
+        run: |
+          sudo apt-get update && sudo apt-get install -y postgresql-client
+          pip install -e ".[dev]"
+          PGPASSWORD=postgres psql -h localhost -U postgres -d vaultrag -c "CREATE ROLE vaultrag_app WITH LOGIN PASSWORD 'vaultrag_dev_pass' NOSUPERUSER NOCREATEDB NOCREATEROLE;"
+          alembic upgrade head
+      - name: Gate 4 — Integration & Dual-Store Reconciliation Tests
+        working-directory: backend
+        run: pytest tests/integration/ -v -x --tb=short
+
+  smoke-eval:
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' || contains(github.event.pull_request.title, 'eval')
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: vaultrag
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d vaultrag"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      qdrant:
+        image: qdrant/qdrant:v1.12.1
+        ports:
+          - 6333:6333
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+    env:
+      DATABASE_URL: postgresql+asyncpg://vaultrag_app:vaultrag_dev_pass@localhost:5432/vaultrag
+      DATABASE_URL_MIGRATIONS: postgresql+asyncpg://postgres:postgres@localhost:5432/vaultrag
+      QDRANT_URL: http://localhost:6333
+      REDIS_URL: redis://localhost:6379/0
+      JWT_SECRET_KEY: ci-test-secret-do-not-use-in-production-32chars
+      PYTHONPATH: "${{ github.workspace }}/backend:${{ github.workspace }}"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Install, migrate, seed & run 60-case smoke eval
+        working-directory: backend
+        run: |
+          sudo apt-get update && sudo apt-get install -y postgresql-client
+          pip install -e ".[dev]"
+          PGPASSWORD=postgres psql -h localhost -U postgres -d vaultrag -c "CREATE ROLE vaultrag_app WITH LOGIN PASSWORD 'vaultrag_dev_pass' NOSUPERUSER NOCREATEDB NOCREATEROLE;"
+          alembic upgrade head
+          python -m evals.seed_demo
+          python -m evals.runner --dataset ci_smoke_v1 --fail-on-security

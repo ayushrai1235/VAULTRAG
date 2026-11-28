@@ -8,7 +8,7 @@ class Settings(BaseSettings):
     """Application settings loaded from environment variables."""
 
     model_config = SettingsConfigDict(
-        env_file=(".env", ".env.dev", "../.env", "../.env.dev"),
+        env_file=("../.env.dev", ".env.dev", "../.env", ".env"),
         env_file_encoding="utf-8",
         extra="ignore",
     )
@@ -53,7 +53,7 @@ class Settings(BaseSettings):
     RRF_K: int = 60
     RERANK_TOP_N: int = 20
     GENERATION_TOP_K: int = 6
-    RERANK_THRESHOLD: float = 0.0
+    RERANK_THRESHOLD: float = -2.5
 
     # --- Ablation / Experimental ---
     PIPELINE_MODE: str = "E7"

@@ -1,5 +1,6 @@
 import asyncio
 import math
+import re
 from dataclasses import dataclass
 from typing import Any, Literal
 from uuid import UUID, uuid4
@@ -154,16 +155,46 @@ class SemanticVerifier:
         return cls._model
 
     def _score_pair_sync(self, evidence_text: str, claim_text: str) -> tuple[float, float]:
-        """Return (entailment_score, contradiction_score) in [0, 1]."""
-        model = self._get_model()
-        raw = model.predict([(evidence_text, claim_text)])
-        logits = raw[0].tolist() if hasattr(raw[0], "tolist") else list(raw[0])
-        if len(logits) == 1:
-            # Binary support model (e.g., HHEM)
-            prob = 1.0 / (1.0 + math.exp(-float(logits[0])))
-            return prob, 1.0 - prob
+        """Return (entailment_score, contradiction_score) in [0, 1].
 
-        probs = _softmax([float(x) for x in logits])
+        Normalizes PDF line breaks and scores sentence-aligned multi-sentence
+        windows (1, 2, and 4 sentences) plus 140-word fallback windows so NLI
+        models trained on shorter premises neither truncate nor split sentences.
+        """
+        model = self._get_model()
+        normalized = re.sub(r"\s+", " ", evidence_text).strip()
+        words = normalized.split()
+        candidates: list[str] = []
+        seen: set[str] = set()
+
+        def _add_candidate(text: str) -> None:
+            cleaned = text.strip()
+            if cleaned and cleaned not in seen:
+                seen.add(cleaned)
+                candidates.append(cleaned)
+
+        if len(words) <= 260:
+            _add_candidate(normalized)
+
+        sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", normalized) if len(s.split()) >= 4]
+        for size in (1, 2, 4):
+            if len(sentences) >= size:
+                for idx in range(len(sentences) - size + 1):
+                    window_text = " ".join(sentences[idx : idx + size])
+                    if len(window_text.split()) <= 260:
+                        _add_candidate(window_text)
+
+        if len(words) > 120:
+            for start in range(0, len(words), 70):
+                _add_candidate(" ".join(words[start : start + 140]))
+                if start + 140 >= len(words):
+                    break
+
+        if not candidates:
+            candidates.append(normalized or evidence_text)
+
+        pairs = [(candidate, claim_text) for candidate in candidates]
+        raw_batch = model.predict(pairs)
         id2label = getattr(getattr(model, "model", None), "config", None)
         label_map: dict[int, str] = getattr(id2label, "id2label", {}) if id2label else {}
         entail_idx = 1
@@ -174,7 +205,20 @@ class SemanticVerifier:
                 entail_idx = int(idx)
             elif "contradict" in lowered:
                 contra_idx = int(idx)
-        return probs[entail_idx], probs[contra_idx]
+
+        best_entail = 0.0
+        best_contra = 0.0
+        for row in raw_batch:
+            logits = row.tolist() if hasattr(row, "tolist") else list(row)
+            if len(logits) == 1:
+                prob = 1.0 / (1.0 + math.exp(-float(logits[0])))
+                entail, contra = prob, 1.0 - prob
+            else:
+                probs = _softmax([float(x) for x in logits])
+                entail, contra = probs[entail_idx], probs[contra_idx]
+            best_entail = max(best_entail, entail)
+            best_contra = max(best_contra, contra)
+        return best_entail, best_contra
 
     async def verify_stage_b(
         self,

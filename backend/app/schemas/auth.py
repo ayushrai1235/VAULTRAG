@@ -1,6 +1,6 @@
 from uuid import UUID
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from app.core.constants import DemoPersona
 
@@ -8,6 +8,13 @@ from app.core.constants import DemoPersona
 class LoginRequest(BaseModel):
     email: str
     password: str
+
+
+class UserSummary(BaseModel):
+    id: UUID
+    email: str
+    full_name: str | None = None
+    status: str = "active"
 
 
 class MembershipSummary(BaseModel):
@@ -21,6 +28,7 @@ class MembershipSummary(BaseModel):
 class LoginResponse(BaseModel):
     access_token: str
     token_type: str = "bearer"
+    user: UserSummary | None = None
     memberships: list[MembershipSummary]
 
 
@@ -38,3 +46,37 @@ class AuthenticatedUser(BaseModel):
     email: str
     is_platform_operator: bool
     active_tenant_id: UUID | None = None
+
+
+class RegisterCompanyRequest(BaseModel):
+    full_name: str = Field(min_length=1, max_length=255)
+    email: str = Field(min_length=3, max_length=255)
+    password: str = Field(min_length=8, max_length=128)
+    company_name: str = Field(min_length=1, max_length=120)
+    company_slug: str | None = Field(default=None, max_length=64)
+
+
+class RegisterRequest(BaseModel):
+    full_name: str = Field(min_length=1, max_length=255)
+    email: str = Field(min_length=3, max_length=255)
+    password: str = Field(min_length=8, max_length=128)
+    invite_token: str | None = None
+
+
+class AcceptInviteRequest(BaseModel):
+    token: str = Field(min_length=1, max_length=255)
+    full_name: str | None = Field(default=None, max_length=255)
+    password: str | None = Field(default=None, max_length=128)
+
+
+class ChangePasswordRequest(BaseModel):
+    current_password: str = Field(min_length=1, max_length=128)
+    new_password: str = Field(min_length=8, max_length=128)
+
+
+class AuthSessionResponse(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+    user: UserSummary
+    active_tenant: MembershipSummary | None = None
+    memberships: list[MembershipSummary]

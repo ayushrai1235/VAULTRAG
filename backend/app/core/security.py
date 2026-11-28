@@ -1,3 +1,5 @@
+import hashlib
+import secrets
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 from uuid import UUID
@@ -7,6 +9,16 @@ import jwt
 
 from app.core.config import get_settings
 from app.core.exceptions import AuthenticationError
+
+
+def generate_invite_token() -> str:
+    """Generate a cryptographically random URL-safe invite token."""
+    return secrets.token_urlsafe(32)
+
+
+def hash_invite_token(token: str) -> str:
+    """Return the SHA-256 hex digest of an invite token."""
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
 def hash_password(password: str) -> str:

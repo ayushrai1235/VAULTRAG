@@ -38,3 +38,22 @@ async def enqueue_deletion_job(doc_id: UUID, tenant_id: UUID) -> None:
 async def enqueue_acl_sync_job(doc_id: UUID, tenant_id: UUID) -> None:
     pool = await get_arq_pool()
     await pool.enqueue_job("process_acl_sync_job", str(doc_id), str(tenant_id))
+
+
+async def enqueue_eval_job(
+    run_id: UUID,
+    tenant_id: UUID,
+    dataset: str,
+    pipeline_mode: str,
+    split: str,
+) -> str | None:
+    pool = await get_arq_pool()
+    job = await pool.enqueue_job(
+        "process_eval_job",
+        str(run_id),
+        str(tenant_id),
+        dataset,
+        pipeline_mode,
+        split,
+    )
+    return job.job_id if job is not None else None

@@ -87,9 +87,31 @@ class RerankingService:
             ]
 
         model = self._get_model()
-        pairs = [(query, c.raw_text) for c in deduped]
-        raw_scores = await asyncio.to_thread(model.predict, pairs)
-        scores = [float(s) for s in raw_scores]
+
+        def _predict_with_windows() -> list[float]:
+            # Build (candidate_idx, text) pairs; add 180-word overlapping windows (stride 90)
+            # for longer chunks so 512-subword cross-encoder truncation never drops tail facts.
+            pair_texts: list[tuple[str, str]] = []
+            pair_owner: list[int] = []
+            for idx, cand in enumerate(deduped):
+                pair_texts.append((query, cand.raw_text))
+                pair_owner.append(idx)
+                words = cand.raw_text.split()
+                if len(words) > 220:
+                    for start in range(0, len(words), 90):
+                        win = " ".join(words[start : start + 180])
+                        pair_texts.append((query, win))
+                        pair_owner.append(idx)
+                        if start + 180 >= len(words):
+                            break
+
+            raw_scores = model.predict(pair_texts)
+            best_per_cand = [float("-inf")] * len(deduped)
+            for owner_idx, raw_s in zip(pair_owner, raw_scores, strict=True):
+                best_per_cand[owner_idx] = max(best_per_cand[owner_idx], float(raw_s))
+            return best_per_cand
+
+        scores = await asyncio.to_thread(_predict_with_windows)
 
         scored = sorted(
             [
@@ -113,8 +135,8 @@ class RerankingService:
         top_score = passing[0].rerank_score
         selected = passing[:3]
         for item in passing[3:max_k]:
-            # Keep additional passages unless score drops sharply below top score
-            if (top_score - item.rerank_score) > 3.0:
+            # Keep additional multi-hop passages unless score drops sharply below top score
+            if (top_score - item.rerank_score) > 7.0:
                 break
             selected.append(item)
         return selected

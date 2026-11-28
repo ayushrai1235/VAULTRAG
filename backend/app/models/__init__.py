@@ -4,6 +4,7 @@ from app.models.conversation import Conversation
 from app.models.document import Document
 from app.models.eval_case import EvalCase
 from app.models.eval_run import EvalRun
+from app.models.invite import TenantInvite
 from app.models.job import IngestionJob
 from app.models.membership import TenantMembership
 from app.models.message import Message
@@ -22,6 +23,7 @@ __all__ = [
     "IngestionJob",
     "Message",
     "Tenant",
+    "TenantInvite",
     "TenantMembership",
     "User",
 ]

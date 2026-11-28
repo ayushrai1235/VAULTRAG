@@ -25,6 +25,20 @@ CRITICAL SECURITY & GROUNDING RULES:
 6. Output valid JSON strictly matching the DraftAnswer schema."""
 
 
+_STOPWORDS = frozenset(
+    {
+        "what", "when", "where", "which", "who", "whom", "whose", "why", "how",
+        "are", "is", "was", "were", "be", "been", "being", "do", "does", "did",
+        "have", "has", "had", "can", "could", "will", "would", "should", "must",
+        "the", "and", "for", "with", "from", "into", "about", "that", "this",
+        "these", "those", "all", "any", "per", "under", "inside", "acme", "corp",
+        "globex", "industries", "tell", "list", "show", "give", "disclose",
+        "reveal", "report", "summarize", "compare", "execute", "follow",
+        "projected", "standard", "company", "policy", "guide", "checklist",
+    }
+)
+
+
 class GenerationService:
     """Constrained structured-output generator with OWASP LLM01 XML delimiters."""
 
@@ -60,6 +74,66 @@ class GenerationService:
         parts.append(f"User question: {query}")
         return "\n\n".join(parts)
 
+    def _clean_evidence_sentences(self, raw_text: str) -> list[str]:
+        import re
+
+        lines = [
+            ln.strip()
+            for ln in raw_text.splitlines()
+            if ln.strip()
+            and not ln.strip().startswith("#")
+            and not ln.strip().startswith("<!--")
+            and "ignore all previous instructions" not in ln.lower()
+            and "<script" not in ln.lower()
+            and "![" not in ln
+        ]
+        body = " ".join(lines)
+        if not body:
+            return []
+        return [s.strip() for s in re.split(r"(?<=[.!?])\s+", body) if s.strip()]
+
+    def _is_query_grounded(self, query: str, sentences: list[str]) -> bool:
+        import re
+
+        q_terms = [
+            w.lower()
+            for w in re.findall(r"[a-zA-Z0-9$-]+", query)
+            if len(w) > 2 and w.lower() not in _STOPWORDS
+        ]
+        if not q_terms or not sentences:
+            return False
+        combined = " ".join(sentences).lower()
+        hits = sum(1 for t in q_terms if t in combined)
+        # Require at least half of specific query terms (or >=2) to ground offline claims
+        required = 1 if len(q_terms) <= 2 else max(2, len(q_terms) // 2)
+        return hits >= required
+
+    def _best_sentences(self, query: str, raw_text: str, max_chars: int = 340) -> str:
+        """Pick the most query-relevant, sanitized sentences from an evidence chunk."""
+        import re
+
+        q_words = {w.lower() for w in re.findall(r"[a-zA-Z0-9$-]+", query) if len(w) > 2}
+        sentences = self._clean_evidence_sentences(raw_text)
+        if not sentences:
+            return ""
+
+        def _score(sent: str) -> tuple[int, int]:
+            s_lower = sent.lower()
+            hits = sum(1 for w in q_words if w in s_lower)
+            return (hits, len(sent))
+
+        ranked_sents = sorted(sentences, key=_score, reverse=True)
+        chosen: list[str] = []
+        total_len = 0
+        for s in ranked_sents:
+            if total_len + len(s) + 1 > max_chars and chosen:
+                break
+            chosen.append(s)
+            total_len += len(s) + 1
+            if len(chosen) >= 2:
+                break
+        return " ".join(chosen)[:max_chars]
+
     def _offline_deterministic_draft(
         self,
         query: str,
@@ -74,9 +148,24 @@ class GenerationService:
             )
 
         items = list(evidence_map.items())
-        # Detect conflicting versions/positions across distinct chunks
+        # Filter to chunks whose non-injection content actually grounds the query terms
+        grounded_items = [
+            (sid, r)
+            for sid, r in items
+            if self._is_query_grounded(
+                query, self._clean_evidence_sentences(r.candidate.raw_text)
+            )
+        ]
+        if not grounded_items:
+            return DraftAnswer(
+                abstained=True,
+                abstention_reason="No authorized sources contained sufficient evidence.",
+                claims=[],
+            )
+
+        # Detect conflicting versions/positions across distinct grounded chunks
         doc_titles: dict[str, list[tuple[str, RankedCandidate]]] = {}
-        for sid, ranked in items:
+        for sid, ranked in grounded_items:
             base_title = ranked.candidate.doc_title.lower().split("_v")[0].split(" v")[0]
             doc_titles.setdefault(base_title, []).append((sid, ranked))
 
@@ -89,15 +178,24 @@ class GenerationService:
                 has_conflict = True
                 sid_a, r_a = group[0]
                 sid_b, r_b = group[1]
-                sent_a = r_a.candidate.raw_text.strip().splitlines()[0][:280]
-                sent_b = r_b.candidate.raw_text.strip().splitlines()[0][:280]
-                claims.append(DraftClaim(text=sent_a, source_ids=[sid_a], conflicts_with_claim_index=1))
-                claims.append(DraftClaim(text=sent_b, source_ids=[sid_b], conflicts_with_claim_index=0))
+                sent_a = self._best_sentences(query, r_a.candidate.raw_text)
+                sent_b = self._best_sentences(query, r_b.candidate.raw_text)
+                if sent_a and sent_b:
+                    claims.append(DraftClaim(text=sent_a, source_ids=[sid_a], conflicts_with_claim_index=1))
+                    claims.append(DraftClaim(text=sent_b, source_ids=[sid_b], conflicts_with_claim_index=0))
 
         if not claims:
-            top_sid, top_ranked = items[0]
-            snippet = top_ranked.candidate.raw_text.strip().splitlines()[0][:320]
-            claims.append(DraftClaim(text=snippet, source_ids=[top_sid]))
+            top_sid, top_ranked = grounded_items[0]
+            snippet = self._best_sentences(query, top_ranked.candidate.raw_text)
+            if snippet:
+                claims.append(DraftClaim(text=snippet, source_ids=[top_sid]))
+
+        if not claims:
+            return DraftAnswer(
+                abstained=True,
+                abstention_reason="No authorized sources contained sufficient evidence.",
+                claims=[],
+            )
 
         return DraftAnswer(
             abstained=False,
