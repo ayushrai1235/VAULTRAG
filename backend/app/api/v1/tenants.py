@@ -8,7 +8,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_user
-from app.api.v1.auth import set_refresh_cookie
+from app.api.v1.auth import issue_refresh_session
 from app.core.config import get_settings
 from app.core.database import get_db, set_tenant_context, set_user_context
 from app.core.exceptions import (
@@ -19,7 +19,6 @@ from app.core.exceptions import (
 )
 from app.core.security import (
     create_access_token,
-    create_refresh_token,
     generate_invite_token,
     hash_invite_token,
     hash_password,
@@ -313,6 +312,9 @@ async def create_tenant(
         outcome="allow",
         metadata={"slug": tenant.slug},
     )
+    await issue_refresh_session(
+        db, response, user_id=user.user_id, tenant_id=tenant.id
+    )
     await db.commit()
 
     access_token = create_access_token(
@@ -320,8 +322,6 @@ async def create_tenant(
         tenant_id=tenant.id,
         roles=list(membership.roles),
     )
-    refresh_token = create_refresh_token(user_id=user.user_id, tenant_id=tenant.id)
-    set_refresh_cookie(response, refresh_token)
 
     return TenantActivateResponse(
         access_token=access_token,
@@ -365,8 +365,10 @@ async def activate_tenant(
         tenant_id=tenant.id,
         roles=list(mem.roles),
     )
-    refresh_token = create_refresh_token(user_id=user.user_id, tenant_id=tenant.id)
-    set_refresh_cookie(response, refresh_token)
+    await issue_refresh_session(
+        db, response, user_id=user.user_id, tenant_id=tenant.id
+    )
+    await db.commit()
     return TenantActivateResponse(
         access_token=access_token,
         active_tenant=TenantMembershipItem(

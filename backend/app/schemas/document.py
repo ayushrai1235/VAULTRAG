@@ -2,7 +2,7 @@ from datetime import datetime
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class UploadResponse(BaseModel):
@@ -12,12 +12,16 @@ class UploadResponse(BaseModel):
 
 
 class PermissionGrant(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     subject_type: Literal["role", "user"]
     subject_id: str = Field(min_length=1, max_length=128)
     permission: Literal["read", "manage"] = "read"
 
 
 class PermissionUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     permissions: list[PermissionGrant]
 
 

@@ -13,6 +13,7 @@ from app.core.config import get_settings
 from app.core.constants import ErrorCode
 from app.core.database import get_db, set_tenant_context
 from app.core.exceptions import ForbiddenError, ResourceNotFoundError, VaultRAGError
+from app.core.rate_limit import enforce_rate_limit
 from app.models.chunk import DocumentChunk
 from app.models.document import Document
 from app.models.job import IngestionJob
@@ -90,6 +91,14 @@ async def upload_document(
     if not membership.is_tenant_admin:
         raise ForbiddenError("Only tenant admins may upload documents")
 
+    await enforce_rate_limit(
+        scope="documents_upload",
+        identifier=f"{tenant_id}:{user.user_id}",
+        max_requests=10,
+        window_seconds=60,
+        detail="Upload rate limit exceeded. Please wait before uploading more files.",
+    )
+
     # Idempotency check
     existing_job = (
         await db.execute(
@@ -107,14 +116,23 @@ async def upload_document(
         )
 
     settings = get_settings()
-    raw_bytes = await file.read()
     max_bytes = settings.MAX_UPLOAD_SIZE_MB * 1024 * 1024
-    if len(raw_bytes) > max_bytes:
-        raise VaultRAGError(
-            detail=f"File exceeds maximum size of {settings.MAX_UPLOAD_SIZE_MB} MB.",
-            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-            code=ErrorCode.ERR_FILE_TOO_LARGE.value,
-        )
+    chunk_size = 1024 * 1024  # 1 MB bounded chunks
+    chunks_buf: list[bytes] = []
+    total_bytes = 0
+    while True:
+        part = await file.read(chunk_size)
+        if not part:
+            break
+        total_bytes += len(part)
+        if total_bytes > max_bytes:
+            raise VaultRAGError(
+                detail=f"File exceeds maximum size of {settings.MAX_UPLOAD_SIZE_MB} MB.",
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                code=ErrorCode.ERR_FILE_TOO_LARGE.value,
+            )
+        chunks_buf.append(part)
+    raw_bytes = b"".join(chunks_buf)
 
     mime_type = _detect_and_validate_mime(
         file.filename or "document", file.content_type, raw_bytes
@@ -218,7 +236,9 @@ async def upload_document(
     await db.commit()
 
     await enqueue_ingestion_job(job.id, tenant_id)
-    return UploadResponse(doc_id=doc.id, job_id=job.id, status="queued")
+    if settings.SYNC_INGESTION:
+        await db.refresh(job)
+    return UploadResponse(doc_id=doc.id, job_id=job.id, status=job.status)
 
 
 @router.get("", response_model=DocumentListResponse)
@@ -489,7 +509,9 @@ async def reindex_document(
     await db.commit()
 
     await enqueue_ingestion_job(job.id, tenant_id)
-    return UploadResponse(doc_id=doc.id, job_id=job.id, status="queued")
+    if settings.SYNC_INGESTION:
+        await db.refresh(job)
+    return UploadResponse(doc_id=doc.id, job_id=job.id, status=job.status)
 
 
 @router.delete("/{doc_id}", status_code=status.HTTP_202_ACCEPTED)
@@ -531,4 +553,4 @@ async def delete_document(
     await db.commit()
 
     await enqueue_deletion_job(doc_id, tenant_id)
-    return {"status": "deleting"}
+    return {"status": "deleted" if get_settings().SYNC_INGESTION else "deleting"}

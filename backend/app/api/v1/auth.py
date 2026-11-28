@@ -1,11 +1,10 @@
 import asyncio
-import time
-from collections import defaultdict, deque
-from datetime import UTC, datetime
-from uuid import UUID
+from datetime import UTC, datetime, timedelta
+from urllib.parse import urlparse
+from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Cookie, Depends, Request, Response, status
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -21,20 +20,25 @@ from app.core.database import (
 from app.core.exceptions import (
     AuthenticationError,
     AuthzUnavailableError,
+    ForbiddenError,
     ResourceNotFoundError,
     VaultRAGError,
 )
+from app.core.rate_limit import enforce_rate_limit, reset_rate_limiters
 from app.core.security import (
     create_access_token,
     create_refresh_token,
     decode_token,
     hash_invite_token,
     hash_password,
+    hash_token,
+    verify_dummy_password,
     verify_password,
 )
 from app.core.validators import normalize_company_slug, normalize_email
 from app.models.invite import TenantInvite
 from app.models.membership import TenantMembership
+from app.models.refresh_token import RefreshToken
 from app.models.tenant import Tenant
 from app.models.user import User
 from app.schemas.auth import (
@@ -61,38 +65,40 @@ _DEMO_PERSONA_MAP: dict[DemoPersona, tuple[str, str]] = {
     DemoPersona.GLOBEX_ADMIN: ("admin@globex.demo", "globex"),
 }
 
-# Sliding-window in-memory IP rate limiters
-_RATE_WINDOW_SECONDS = 60.0
-_LOGIN_MAX_ATTEMPTS = 5
-_REGISTER_MAX_ATTEMPTS = 10
-_login_attempts: dict[str, deque[float]] = defaultdict(deque)
-_register_attempts: dict[str, deque[float]] = defaultdict(deque)
 _audit = AuditService()
 
 
 def reset_login_rate_limiter() -> None:
     """Clear auth rate-limiter buckets (used in tests)."""
-    _login_attempts.clear()
-    _register_attempts.clear()
+    reset_rate_limiters()
 
 
-def _enforce_rate_limit(
-    buckets: dict[str, deque[float]],
-    request: Request,
-    max_attempts: int,
-    detail: str,
-) -> None:
-    client_ip = request.client.host if request.client else "unknown"
-    now = time.monotonic()
-    bucket = buckets[client_ip]
-    while bucket and now - bucket[0] > _RATE_WINDOW_SECONDS:
-        bucket.popleft()
-    if len(bucket) >= max_attempts:
-        raise VaultRAGError(
-            detail=detail,
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-        )
-    bucket.append(now)
+def _client_ip(request: Request) -> str:
+    return request.client.host if request.client else "unknown"
+
+
+def _enforce_csrf_origin(request: Request) -> None:
+    """Verify Origin/Referer against FRONTEND_URL on cookie-authenticated endpoints."""
+    settings = get_settings()
+    allowed = urlparse(settings.FRONTEND_URL)
+    allowed_origin = f"{allowed.scheme}://{allowed.netloc}".lower()
+
+    origin = request.headers.get("origin")
+    if origin is not None:
+        if origin.strip().lower().rstrip("/") != allowed_origin:
+            raise ForbiddenError("Cross-site request blocked: invalid Origin")
+        return
+
+    referer = request.headers.get("referer")
+    if referer is not None:
+        parsed_ref = urlparse(referer.strip())
+        ref_origin = f"{parsed_ref.scheme}://{parsed_ref.netloc}".lower()
+        if ref_origin != allowed_origin:
+            raise ForbiddenError("Cross-site request blocked: invalid Referer")
+        return
+
+    if settings.APP_ENV == "production":
+        raise ForbiddenError("Missing Origin or Referer header")
 
 
 def set_refresh_cookie(response: Response, refresh_token: str) -> None:
@@ -107,6 +113,31 @@ def set_refresh_cookie(response: Response, refresh_token: str) -> None:
         max_age=settings.JWT_REFRESH_EXPIRE_DAYS * 86400,
         path="/api/v1/auth",
     )
+
+
+async def issue_refresh_session(
+    db: AsyncSession,
+    response: Response,
+    *,
+    user_id: UUID,
+    tenant_id: UUID | None,
+    family_id: UUID | None = None,
+) -> str:
+    """Create, persist (under RLS), and set cookie for a rotated/new refresh token."""
+    settings = get_settings()
+    raw_refresh = create_refresh_token(user_id=user_id, tenant_id=tenant_id)
+    fam = family_id or uuid4()
+    await set_user_context(db, str(user_id))
+    db.add(
+        RefreshToken(
+            user_id=user_id,
+            token_hash=hash_token(raw_refresh),
+            family_id=fam,
+            expires_at=datetime.now(UTC) + timedelta(days=settings.JWT_REFRESH_EXPIRE_DAYS),
+        )
+    )
+    set_refresh_cookie(response, raw_refresh)
+    return raw_refresh
 
 
 def _to_user_summary(user: User) -> UserSummary:
@@ -189,11 +220,12 @@ def build_auth_router() -> APIRouter:
         response: Response,
         db: AsyncSession = Depends(get_db),
     ) -> LoginResponse:
-        _enforce_rate_limit(
-            _login_attempts,
-            request,
-            _LOGIN_MAX_ATTEMPTS,
-            "Too many login attempts. Please try again shortly.",
+        await enforce_rate_limit(
+            scope="auth_login",
+            identifier=_client_ip(request),
+            max_requests=5,
+            window_seconds=60,
+            detail="Too many login attempts. Please try again shortly.",
         )
         email = body.email.strip().lower()
 
@@ -217,11 +249,11 @@ def build_auth_router() -> APIRouter:
         except (TimeoutError, SQLAlchemyError, OSError) as exc:
             raise AuthzUnavailableError() from exc
 
-        if (
-            user is None
-            or user.status != "active"
-            or not verify_password(body.password, user.password_hash)
-        ):
+        if user is None or user.status != "active":
+            verify_dummy_password(body.password)
+            raise AuthenticationError("Invalid email or password")
+
+        if not verify_password(body.password, user.password_hash):
             raise AuthenticationError("Invalid email or password")
 
         memberships = _to_membership_summaries(membership_rows)
@@ -230,8 +262,12 @@ def build_auth_router() -> APIRouter:
         access_token = create_access_token(
             user_id=user.id, tenant_id=None, roles=[]
         )
-        refresh_token = create_refresh_token(user_id=user.id, tenant_id=None)
-        set_refresh_cookie(response, refresh_token)
+        try:
+            await issue_refresh_session(db, response, user_id=user.id, tenant_id=None)
+            await db.commit()
+        except (TimeoutError, SQLAlchemyError, OSError) as exc:
+            await db.rollback()
+            raise AuthzUnavailableError() from exc
 
         return LoginResponse(
             access_token=access_token,
@@ -250,11 +286,12 @@ def build_auth_router() -> APIRouter:
         response: Response,
         db: AsyncSession = Depends(get_db),
     ) -> AuthSessionResponse:
-        _enforce_rate_limit(
-            _register_attempts,
-            request,
-            _REGISTER_MAX_ATTEMPTS,
-            "Too many registration attempts. Please try again shortly.",
+        await enforce_rate_limit(
+            scope="auth_register_company",
+            identifier=_client_ip(request),
+            max_requests=10,
+            window_seconds=60,
+            detail="Too many registration attempts. Please try again shortly.",
         )
         email = normalize_email(body.email)
         full_name = body.full_name.strip()
@@ -319,6 +356,9 @@ def build_auth_router() -> APIRouter:
                 outcome="allow",
                 metadata={"slug": tenant.slug},
             )
+            await issue_refresh_session(
+                db, response, user_id=user.id, tenant_id=tenant.id
+            )
             await db.commit()
         except VaultRAGError:
             raise
@@ -336,8 +376,6 @@ def build_auth_router() -> APIRouter:
         access_token = create_access_token(
             user_id=user.id, tenant_id=tenant.id, roles=list(membership.roles)
         )
-        refresh_token = create_refresh_token(user_id=user.id, tenant_id=tenant.id)
-        set_refresh_cookie(response, refresh_token)
 
         return AuthSessionResponse(
             access_token=access_token,
@@ -357,11 +395,12 @@ def build_auth_router() -> APIRouter:
         response: Response,
         db: AsyncSession = Depends(get_db),
     ) -> AuthSessionResponse:
-        _enforce_rate_limit(
-            _register_attempts,
-            request,
-            _REGISTER_MAX_ATTEMPTS,
-            "Too many registration attempts. Please try again shortly.",
+        await enforce_rate_limit(
+            scope="auth_register",
+            identifier=_client_ip(request),
+            max_requests=10,
+            window_seconds=60,
+            detail="Too many registration attempts. Please try again shortly.",
         )
         email = normalize_email(body.email)
         full_name = body.full_name.strip()
@@ -439,6 +478,10 @@ def build_auth_router() -> APIRouter:
                 )
                 memberships = [active_summary]
 
+            target_tid = active_summary.tenant_id if active_summary is not None else None
+            await issue_refresh_session(
+                db, response, user_id=user.id, tenant_id=target_tid
+            )
             await db.commit()
         except VaultRAGError:
             raise
@@ -446,22 +489,12 @@ def build_auth_router() -> APIRouter:
             await db.rollback()
             raise AuthzUnavailableError() from exc
 
-        if active_summary is not None:
-            access_token = create_access_token(
-                user_id=user.id,
-                tenant_id=active_summary.tenant_id,
-                roles=active_summary.roles,
-            )
-            refresh_token = create_refresh_token(
-                user_id=user.id, tenant_id=active_summary.tenant_id
-            )
-        else:
-            access_token = create_access_token(
-                user_id=user.id, tenant_id=None, roles=[]
-            )
-            refresh_token = create_refresh_token(user_id=user.id, tenant_id=None)
+        access_token = create_access_token(
+            user_id=user.id,
+            tenant_id=active_summary.tenant_id if active_summary else None,
+            roles=active_summary.roles if active_summary else [],
+        )
 
-        set_refresh_cookie(response, refresh_token)
         return AuthSessionResponse(
             access_token=access_token,
             user=_to_user_summary(user),
@@ -472,10 +505,18 @@ def build_auth_router() -> APIRouter:
     @router.post("/accept-invite", response_model=AuthSessionResponse)
     async def accept_invite(
         body: AcceptInviteRequest,
+        request: Request,
         response: Response,
         bearer_token: str | None = Depends(oauth2_scheme),
         db: AsyncSession = Depends(get_db),
     ) -> AuthSessionResponse:
+        await enforce_rate_limit(
+            scope="auth_accept_invite",
+            identifier=_client_ip(request),
+            max_requests=10,
+            window_seconds=60,
+            detail="Too many invite attempts. Please try again shortly.",
+        )
         authed: AuthenticatedUser | None = None
         if bearer_token:
             authed = await get_current_user(token=bearer_token, db=db)
@@ -571,6 +612,9 @@ def build_auth_router() -> APIRouter:
                 metadata={"roles": list(invite.roles)},
             )
             membership_rows = await _load_active_memberships(db, user.id)
+            await issue_refresh_session(
+                db, response, user_id=user.id, tenant_id=invited_tenant.id
+            )
             await db.commit()
         except VaultRAGError:
             raise
@@ -591,10 +635,6 @@ def build_auth_router() -> APIRouter:
             tenant_id=invited_tenant.id,
             roles=list(membership.roles),
         )
-        refresh_token = create_refresh_token(
-            user_id=user.id, tenant_id=invited_tenant.id
-        )
-        set_refresh_cookie(response, refresh_token)
 
         return AuthSessionResponse(
             access_token=access_token,
@@ -623,6 +663,17 @@ def build_auth_router() -> APIRouter:
                 )
 
             db_user.password_hash = hash_password(body.new_password)
+            # Revoke all active refresh token sessions immediately
+            await set_user_context(db, str(user.user_id))
+            await db.execute(
+                update(RefreshToken)
+                .where(
+                    RefreshToken.user_id == user.user_id,
+                    RefreshToken.revoked_at.is_(None),
+                )
+                .values(revoked_at=datetime.now(UTC))
+            )
+
             if user.active_tenant_id is not None:
                 await _audit.log(
                     db,
@@ -644,10 +695,19 @@ def build_auth_router() -> APIRouter:
 
     @router.post("/refresh", response_model=RefreshResponse)
     async def refresh(
+        request: Request,
         response: Response,
         refresh_token: str | None = Cookie(default=None),
         db: AsyncSession = Depends(get_db),
     ) -> RefreshResponse:
+        _enforce_csrf_origin(request)
+        await enforce_rate_limit(
+            scope="auth_refresh",
+            identifier=_client_ip(request),
+            max_requests=10,
+            window_seconds=60,
+            detail="Too many refresh attempts. Please try again shortly.",
+        )
         if not refresh_token:
             raise AuthenticationError("Missing refresh token")
 
@@ -659,12 +719,39 @@ def build_auth_router() -> APIRouter:
         except (KeyError, ValueError) as exc:
             raise AuthenticationError("Malformed refresh token") from exc
 
+        token_digest = hash_token(refresh_token)
+        now = datetime.now(UTC)
+
         try:
-            async def _load() -> tuple[User | None, TenantMembership | None]:
+            async def _load_and_rotate() -> tuple[
+                User | None,
+                TenantMembership | None,
+                RefreshToken | None,
+                bool,
+            ]:
                 await set_user_context(db, str(user_id))
                 u = (
                     await db.execute(select(User).where(User.id == user_id))
                 ).scalar_one_or_none()
+                rt = (
+                    await db.execute(
+                        select(RefreshToken).where(RefreshToken.token_hash == token_digest)
+                    )
+                ).scalar_one_or_none()
+                if rt is None:
+                    return u, None, None, False
+                if rt.revoked_at is not None:
+                    # Replay attack detected: revoke the entire token family immediately
+                    await db.execute(
+                        update(RefreshToken)
+                        .where(
+                            RefreshToken.family_id == rt.family_id,
+                            RefreshToken.revoked_at.is_(None),
+                        )
+                        .values(revoked_at=now)
+                    )
+                    return u, None, rt, True
+
                 mem = None
                 if u is not None and tenant_id is not None:
                     mem = (
@@ -676,13 +763,25 @@ def build_auth_router() -> APIRouter:
                             )
                         )
                     ).scalar_one_or_none()
-                return u, mem
+                return u, mem, rt, False
 
-            user, membership = await asyncio.wait_for(
-                _load(), timeout=settings.DB_AUTHZ_TIMEOUT_SECONDS
+            user, membership, rt_row, replay_detected = await asyncio.wait_for(
+                _load_and_rotate(), timeout=settings.DB_AUTHZ_TIMEOUT_SECONDS
             )
         except (TimeoutError, SQLAlchemyError, OSError) as exc:
             raise AuthzUnavailableError() from exc
+
+        if replay_detected:
+            await db.commit()
+            raise AuthenticationError("Refresh token reuse detected; session revoked")
+
+        if rt_row is None:
+            raise AuthenticationError("Refresh token is unrecognized or revoked")
+
+        if rt_row.expires_at <= now:
+            rt_row.revoked_at = now
+            await db.commit()
+            raise AuthenticationError("Refresh token expired")
 
         if user is None or user.status != "active":
             raise AuthenticationError("User account is inactive or does not exist")
@@ -692,8 +791,21 @@ def build_auth_router() -> APIRouter:
         new_access = create_access_token(
             user_id=user.id, tenant_id=effective_tid, roles=roles
         )
-        new_refresh = create_refresh_token(user_id=user.id, tenant_id=effective_tid)
-        set_refresh_cookie(response, new_refresh)
+
+        # Rotate refresh token in the same family
+        rt_row.revoked_at = now
+        try:
+            await issue_refresh_session(
+                db,
+                response,
+                user_id=user.id,
+                tenant_id=effective_tid,
+                family_id=rt_row.family_id,
+            )
+            await db.commit()
+        except (TimeoutError, SQLAlchemyError, OSError) as exc:
+            await db.rollback()
+            raise AuthzUnavailableError() from exc
 
         return RefreshResponse(access_token=new_access)
 
@@ -703,8 +815,38 @@ def build_auth_router() -> APIRouter:
         return {"demo_mode": settings.APP_ENV == "demo"}
 
     @router.post("/logout")
-    async def logout(response: Response) -> dict[str, str]:
-        """Clear the httpOnly refresh_token cookie."""
+    async def logout(
+        request: Request,
+        response: Response,
+        refresh_token: str | None = Cookie(default=None),
+        db: AsyncSession = Depends(get_db),
+    ) -> dict[str, str]:
+        """Revoke active refresh token family and clear the httpOnly refresh_token cookie."""
+        _enforce_csrf_origin(request)
+        if refresh_token:
+            try:
+                payload = decode_token(refresh_token, expected_type="refresh")
+                user_id = UUID(str(payload["sub"]))
+                token_digest = hash_token(refresh_token)
+                await set_user_context(db, str(user_id))
+                rt = (
+                    await db.execute(
+                        select(RefreshToken).where(RefreshToken.token_hash == token_digest)
+                    )
+                ).scalar_one_or_none()
+                if rt is not None:
+                    await db.execute(
+                        update(RefreshToken)
+                        .where(
+                            RefreshToken.family_id == rt.family_id,
+                            RefreshToken.revoked_at.is_(None),
+                        )
+                        .values(revoked_at=datetime.now(UTC))
+                    )
+                    await db.commit()
+            except (AuthenticationError, KeyError, ValueError, SQLAlchemyError, OSError):
+                await db.rollback()
+
         response.delete_cookie(
             key="refresh_token",
             path="/api/v1/auth",
@@ -759,8 +901,10 @@ def build_auth_router() -> APIRouter:
             access_token = create_access_token(
                 user_id=user.id, tenant_id=tenant.id, roles=list(membership.roles)
             )
-            refresh_token = create_refresh_token(user_id=user.id, tenant_id=tenant.id)
-            set_refresh_cookie(response, refresh_token)
+            await issue_refresh_session(
+                db, response, user_id=user.id, tenant_id=tenant.id
+            )
+            await db.commit()
 
             return LoginResponse(
                 access_token=access_token,

@@ -1,13 +1,15 @@
 from uuid import UUID
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.core.constants import DemoPersona
 
 
 class LoginRequest(BaseModel):
-    email: str
-    password: str
+    model_config = ConfigDict(extra="forbid")
+
+    email: str = Field(min_length=3, max_length=255)
+    password: str = Field(min_length=1, max_length=128)
 
 
 class UserSummary(BaseModel):
@@ -38,6 +40,8 @@ class RefreshResponse(BaseModel):
 
 
 class DemoSwitchRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     demo_persona_id: DemoPersona
 
 
@@ -49,6 +53,8 @@ class AuthenticatedUser(BaseModel):
 
 
 class RegisterCompanyRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     full_name: str = Field(min_length=1, max_length=255)
     email: str = Field(min_length=3, max_length=255)
     password: str = Field(min_length=8, max_length=128)
@@ -57,6 +63,8 @@ class RegisterCompanyRequest(BaseModel):
 
 
 class RegisterRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     full_name: str = Field(min_length=1, max_length=255)
     email: str = Field(min_length=3, max_length=255)
     password: str = Field(min_length=8, max_length=128)
@@ -64,12 +72,16 @@ class RegisterRequest(BaseModel):
 
 
 class AcceptInviteRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     token: str = Field(min_length=1, max_length=255)
     full_name: str | None = Field(default=None, max_length=255)
     password: str | None = Field(default=None, max_length=128)
 
 
 class ChangePasswordRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     current_password: str = Field(min_length=1, max_length=128)
     new_password: str = Field(min_length=8, max_length=128)
 

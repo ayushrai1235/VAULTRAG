@@ -8,6 +8,7 @@ from app.main import create_app
 @pytest.mark.asyncio
 async def test_demo_switch_disabled_in_production(env_override) -> None:
     env_override["APP_ENV"] = "production"
+    env_override["JWT_SECRET_KEY"] = "prod-test-signing-key-9f8e7d6c5b4a3210"
     get_settings.cache_clear()
 
     app = create_app()

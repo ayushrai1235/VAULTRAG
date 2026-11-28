@@ -110,7 +110,32 @@ jobs:
         working-directory: backend
         env:
           APP_ENV: production
+          JWT_SECRET_KEY: ci-ephemeral-signing-key-9f8e7d6c5b4a3210-v1
         run: pytest tests/security/test_demo_isolation.py -v
+
+  security-scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Python SAST & dependency audit (bandit + pip-audit)
+        working-directory: backend
+        run: |
+          pip install -e ".[dev]"
+          bandit -r app -ll
+          pip-audit
+      - name: Frontend dependency audit (npm audit)
+        working-directory: frontend
+        run: |
+          npm ci
+          npm audit --audit-level=high
 
   integration-tests:
     runs-on: ubuntu-latest

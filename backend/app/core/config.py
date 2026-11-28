@@ -1,7 +1,19 @@
 from functools import lru_cache
 from typing import Literal
 
+from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+_WEAK_SECRET_MARKERS = (
+    "dev-only",
+    "insecure",
+    "do-not-use",
+    "change-me",
+    "changeme",
+    "example",
+    "secret-key",
+    "default",
+)
 
 
 class Settings(BaseSettings):
@@ -26,7 +38,9 @@ class Settings(BaseSettings):
 
     # --- Infrastructure ---
     REDIS_URL: str = "redis://localhost:6379/0"
+    SYNC_INGESTION: bool = False
     QDRANT_URL: str = "http://localhost:6333"
+    QDRANT_API_KEY: str | None = None
     QDRANT_COLLECTION: str = "knowledge_chunks"
     STORAGE_DIR: str = "./storage"
     GEMINI_API_KEY: str | None = None
@@ -50,6 +64,8 @@ class Settings(BaseSettings):
     CHUNK_OVERLAP_TOKENS: int = 60
     MAX_UPLOAD_SIZE_MB: int = 25
     MAX_PAGES: int = 200
+    PARSE_TIMEOUT_SECONDS: float = 30.0
+    MAX_EXTRACTED_CHARS: int = 2_000_000
     RRF_K: int = 60
     RERANK_TOP_N: int = 20
     GENERATION_TOP_K: int = 6
@@ -60,6 +76,24 @@ class Settings(BaseSettings):
 
     # --- Evaluation ---
     EVAL_JUDGE_MODEL: str = "gemini-2.5-pro"
+
+    @model_validator(mode="after")
+    def _validate_production_security(self) -> "Settings":
+        if self.APP_ENV == "production":
+            secret_lower = self.JWT_SECRET_KEY.strip().lower()
+            if len(self.JWT_SECRET_KEY.strip()) < 32 or any(
+                marker in secret_lower for marker in _WEAK_SECRET_MARKERS
+            ):
+                raise ValueError(
+                    "In APP_ENV=production, JWT_SECRET_KEY must be at least 32 characters "
+                    "and must not match any default/example secret."
+                )
+            frontend_url = self.FRONTEND_URL.strip()
+            if "*" in frontend_url or not frontend_url.startswith(("http://", "https://")):
+                raise ValueError(
+                    "In APP_ENV=production, FRONTEND_URL must be a concrete origin URL without '*'."
+                )
+        return self
 
 
 @lru_cache

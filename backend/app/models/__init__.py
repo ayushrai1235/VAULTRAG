@@ -9,6 +9,7 @@ from app.models.job import IngestionJob
 from app.models.membership import TenantMembership
 from app.models.message import Message
 from app.models.permission import DocumentPermission
+from app.models.refresh_token import RefreshToken
 from app.models.tenant import Tenant
 from app.models.user import User
 
@@ -22,6 +23,7 @@ __all__ = [
     "EvalRun",
     "IngestionJob",
     "Message",
+    "RefreshToken",
     "Tenant",
     "TenantInvite",
     "TenantMembership",

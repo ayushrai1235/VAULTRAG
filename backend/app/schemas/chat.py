@@ -1,7 +1,7 @@
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 ClaimStatus = Literal[
     "verified",
@@ -49,7 +49,9 @@ class VerifiedClaim(BaseModel):
 
 
 class QueryRequest(BaseModel):
-    query: str = Field(min_length=1, max_length=4000)
+    model_config = ConfigDict(extra="forbid")
+
+    query: str = Field(min_length=1, max_length=2000)
     conversation_id: UUID | None = None
     strict_mode: bool = True
     pipeline_mode: str | None = None

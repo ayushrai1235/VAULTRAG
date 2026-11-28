@@ -6,6 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_user
 from app.core.authorization import AuthorizationService
+from app.core.config import get_settings
 from app.core.database import get_db
 from app.core.exceptions import ForbiddenError, ResourceNotFoundError
 from app.models.job import IngestionJob
@@ -150,4 +151,20 @@ async def retry_job(
     await db.commit()
 
     await enqueue_ingestion_job(job.id, tenant_id)
+    if get_settings().SYNC_INGESTION:
+        await db.refresh(job)
+        return JobItem(
+            id=job.id,
+            tenant_id=job.tenant_id,
+            document_id=job.document_id,
+            target_version=job.target_version,
+            job_type=job.job_type,
+            status=job.status,
+            stage=job.stage,
+            attempts=job.attempts,
+            error_code=job.error_code,
+            error_detail=job.error_detail,
+            created_at=job.created_at,
+            updated_at=job.updated_at,
+        )
     return item

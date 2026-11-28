@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.deps import get_current_user
 from app.core.database import get_db
 from app.core.exceptions import VaultRAGError
+from app.core.rate_limit import enforce_rate_limit
 from app.schemas.auth import AuthenticatedUser
 from app.schemas.chat import QueryRequest
 from app.services.orchestrator import QueryOrchestrator
@@ -35,6 +36,13 @@ async def chat_query(
     orchestrator: QueryOrchestrator = Depends(get_orchestrator),
 ) -> Response:
     """Execute verifiable RAG query returning SSE stream (or JSON if requested)."""
+    await enforce_rate_limit(
+        scope="chat_query",
+        identifier=str(user.user_id),
+        max_requests=30,
+        window_seconds=60,
+        detail="Query rate limit exceeded. Please wait before sending more questions.",
+    )
     accept = (request.headers.get("accept") or "").lower()
     wants_json = "application/json" in accept and "text/event-stream" not in accept
 

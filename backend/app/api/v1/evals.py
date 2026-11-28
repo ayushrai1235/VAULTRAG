@@ -83,13 +83,15 @@ async def trigger_eval_run(
     arq_job_id = await enqueue_eval_job(
         run.id, tenant_id, body.dataset, body.pipeline_mode, body.split
     )
+    if settings.SYNC_INGESTION:
+        await db.refresh(run)
     job_uuid: UUID | None = None
     if arq_job_id:
         try:
             job_uuid = UUID(arq_job_id)
         except ValueError:
             job_uuid = None
-    return EvalRunCreateResponse(run_id=run.id, job_id=job_uuid, status="running")
+    return EvalRunCreateResponse(run_id=run.id, job_id=job_uuid, status=run.status)
 
 
 @router.get("", response_model=list[EvalRunItem])

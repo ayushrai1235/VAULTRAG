@@ -2,10 +2,12 @@ from datetime import datetime
 from typing import Any
 from uuid import UUID
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 
 class EvalRunRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     dataset: str = "ci_smoke_v1"
     pipeline_mode: str = "E7"
     split: str = "ci_smoke"

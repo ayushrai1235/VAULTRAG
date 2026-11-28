@@ -2,7 +2,7 @@ from datetime import datetime
 from typing import Any, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class TenantMembershipItem(BaseModel):
@@ -21,11 +21,15 @@ class TenantActivateResponse(BaseModel):
 
 
 class CreateTenantRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     name: str = Field(min_length=1, max_length=120)
     slug: str | None = Field(default=None, max_length=64)
 
 
 class UpdateTenantRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     name: str = Field(min_length=1, max_length=120)
 
 
@@ -47,6 +51,8 @@ class TenantRolesResponse(BaseModel):
 
 
 class AddRoleRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     role: str = Field(min_length=2, max_length=32)
 
 
@@ -61,6 +67,8 @@ class MemberItem(BaseModel):
 
 
 class CreateMemberRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     full_name: str = Field(min_length=1, max_length=255)
     email: str = Field(min_length=3, max_length=255)
     temporary_password: str | None = Field(default=None, max_length=128)
@@ -69,12 +77,16 @@ class CreateMemberRequest(BaseModel):
 
 
 class UpdateMemberRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     roles: list[str] | None = None
     is_tenant_admin: bool | None = None
     status: Literal["active", "suspended"] | None = None
 
 
 class CreateInviteRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     email: str = Field(min_length=3, max_length=255)
     roles: list[str] = Field(default_factory=lambda: ["public"])
     is_tenant_admin: bool = False

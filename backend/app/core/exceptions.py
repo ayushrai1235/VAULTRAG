@@ -1,7 +1,14 @@
+import logging
+from typing import Any
+from uuid import uuid4
+
 from fastapi import FastAPI, Request, status
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from app.core.constants import ErrorCode
+
+logger = logging.getLogger("vaultrag.errors")
 
 
 class VaultRAGError(Exception):
@@ -55,16 +62,53 @@ class AuthzUnavailableError(VaultRAGError):
 
 
 def register_exception_handlers(app: FastAPI) -> None:
-    """Attach structured VaultRAG exception handlers to the FastAPI app."""
+    """Attach structured, non-leaking VaultRAG exception handlers to the FastAPI app."""
 
     @app.exception_handler(VaultRAGError)
     async def vaultrag_error_handler(_: Request, exc: VaultRAGError) -> JSONResponse:
-        payload: dict[str, str] = {"detail": exc.detail}
+        payload: dict[str, Any] = {"detail": exc.detail}
         if exc.code:
             payload["code"] = exc.code
+        if exc.status_code >= status.HTTP_500_INTERNAL_SERVER_ERROR:
+            payload["trace_id"] = str(uuid4())
         headers = (
             {"WWW-Authenticate": "Bearer"}
             if exc.status_code == status.HTTP_401_UNAUTHORIZED
             else None
         )
         return JSONResponse(status_code=exc.status_code, content=payload, headers=headers)
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_error_handler(
+        _: Request, exc: RequestValidationError
+    ) -> JSONResponse:
+        trace_id = str(uuid4())
+        sanitized_errors = [
+            {
+                "loc": [str(part) for part in err.get("loc", ())],
+                "msg": str(err.get("msg", "Invalid input")),
+            }
+            for err in exc.errors()
+        ]
+        return JSONResponse(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            content={
+                "detail": "Request validation failed.",
+                "code": "VALIDATION_ERROR",
+                "trace_id": trace_id,
+                "errors": sanitized_errors,
+            },
+        )
+
+    @app.exception_handler(Exception)
+    async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+        trace_id = str(uuid4())
+        logger.exception("Unhandled error trace_id=%s path=%s", trace_id, request.url.path)
+        return JSONResponse(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            content={
+                "detail": "An internal error occurred.",
+                "code": "INTERNAL_ERROR",
+                "trace_id": trace_id,
+            },
+        )

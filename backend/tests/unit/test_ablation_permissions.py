@@ -44,6 +44,7 @@ async def test_pipeline_mode_override_blocked_for_non_admin_and_production(
 
     # Admin still blocked in production
     env_override["APP_ENV"] = "production"
+    env_override["JWT_SECRET_KEY"] = "prod-test-signing-key-9f8e7d6c5b4a3210"
     get_settings.cache_clear()
     admin_membership = SimpleNamespace(
         user_id=uid, tenant_id=tid, roles=["admin"], is_tenant_admin=True, status="active"

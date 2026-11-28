@@ -49,7 +49,7 @@ def _slugify_heading(title: str) -> str:
     return f"#{slug or 'section'}"
 
 
-def _parse_pdf_sync(file_path: str, max_pages: int) -> ParseResult:
+def _parse_pdf_sync(file_path: str, max_pages: int, max_chars: int) -> ParseResult:
     try:
         doc = pymupdf.open(file_path)
     except (pymupdf.FileDataError, RuntimeError, OSError) as exc:
@@ -80,6 +80,7 @@ def _parse_pdf_sync(file_path: str, max_pages: int) -> ParseResult:
 
         pages: list[PageContent] = []
         total_non_ws = 0
+        total_chars = 0
         combined_sample: list[str] = []
 
         for idx in range(total_pages):
@@ -92,6 +93,16 @@ def _parse_pdf_sync(file_path: str, max_pages: int) -> ParseResult:
                 if len(b) >= 5 and isinstance(b[4], str) and b[4].strip()
             ]
             page_text = "\n\n".join(text_blocks) if text_blocks else page.get_text("text").strip()
+            total_chars += len(page_text)
+            if total_chars > max_chars:
+                return ParseResult(
+                    pages=[],
+                    total_pages=total_pages,
+                    error_code=ErrorCode.ERR_CORRUPTED_FILE,
+                    error_message=(
+                        f"Extracted text exceeds maximum character limit ({max_chars})."
+                    ),
+                )
             non_ws = len(re.sub(r"\s+", "", page_text))
             total_non_ws += non_ws
             if page_text:
@@ -124,7 +135,7 @@ def _parse_pdf_sync(file_path: str, max_pages: int) -> ParseResult:
         doc.close()
 
 
-def _parse_markdown_sync(file_path: str) -> ParseResult:
+def _parse_markdown_sync(file_path: str, max_chars: int) -> ParseResult:
     try:
         raw = Path(file_path).read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as exc:
@@ -133,6 +144,14 @@ def _parse_markdown_sync(file_path: str) -> ParseResult:
             total_pages=0,
             error_code=ErrorCode.ERR_CORRUPTED_FILE,
             error_message=f"Unable to read Markdown file: {exc}",
+        )
+
+    if len(raw) > max_chars:
+        return ParseResult(
+            pages=[],
+            total_pages=0,
+            error_code=ErrorCode.ERR_CORRUPTED_FILE,
+            error_message=f"Markdown document exceeds maximum character limit ({max_chars}).",
         )
 
     if len(re.sub(r"\s+", "", raw)) < 50:
@@ -202,11 +221,41 @@ def _parse_markdown_sync(file_path: str) -> ParseResult:
 
 
 async def parse_pdf(file_path: str) -> ParseResult:
-    """Parse a PDF asynchronously in a worker thread with operational guardrails."""
+    """Parse a PDF asynchronously in a worker thread with timeout and size guardrails."""
     settings = get_settings()
-    return await asyncio.to_thread(_parse_pdf_sync, file_path, settings.MAX_PAGES)
+    try:
+        return await asyncio.wait_for(
+            asyncio.to_thread(
+                _parse_pdf_sync,
+                file_path,
+                settings.MAX_PAGES,
+                settings.MAX_EXTRACTED_CHARS,
+            ),
+            timeout=settings.PARSE_TIMEOUT_SECONDS,
+        )
+    except TimeoutError:
+        return ParseResult(
+            pages=[],
+            total_pages=0,
+            error_code=ErrorCode.ERR_CORRUPTED_FILE,
+            error_message="Document parsing timed out.",
+        )
 
 
 async def parse_markdown(file_path: str) -> ParseResult:
-    """Parse a Markdown document asynchronously using heading-aware AST splitting."""
-    return await asyncio.to_thread(_parse_markdown_sync, file_path)
+    """Parse a Markdown document asynchronously with timeout and size guardrails."""
+    settings = get_settings()
+    try:
+        return await asyncio.wait_for(
+            asyncio.to_thread(
+                _parse_markdown_sync, file_path, settings.MAX_EXTRACTED_CHARS
+            ),
+            timeout=settings.PARSE_TIMEOUT_SECONDS,
+        )
+    except TimeoutError:
+        return ParseResult(
+            pages=[],
+            total_pages=0,
+            error_code=ErrorCode.ERR_CORRUPTED_FILE,
+            error_message="Document parsing timed out.",
+        )
